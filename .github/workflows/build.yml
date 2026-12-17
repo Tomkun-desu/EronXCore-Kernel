@@ -182,6 +182,9 @@ jobs:
           NM_PIN_INPUT: ${{ inputs.nm_pin }}
         run: bash "$SRC_DIR/.github/scripts/setup-nomount.sh"
 
+      - name: Patch device modules for AOSP 6.6 API
+        run: bash "$SRC_DIR/.github/scripts/patch-device-modules.sh"
+
       - name: Apply kernel configs
         env:
           USE_DS: ${{ steps.opts.outputs.use_ds }}
