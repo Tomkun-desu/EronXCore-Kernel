@@ -1,0 +1,402 @@
+name: EronXCore Kernel Build
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: "Release type"
+        type: choice
+        options:
+          - Release
+          - Pre-Release
+          - None
+        default: Release
+      use_ds:
+        description: "Enable Droidspaces-OSS (SYSVIPC kABI fix + IPC configs)"
+        type: boolean
+        default: true
+      use_nomount:
+        description: "Enable NoMount VFS hooks + CONFIG_NOMOUNT"
+        type: boolean
+        default: true
+      use_cache:
+        description: "Restore/save Bazel cache"
+        type: boolean
+        default: true
+      ksu_pin:
+        description: "KernelSU-Next pin (40-char sha). Empty = floating dev-susfs tip"
+        type: string
+        default: ""
+      susfs_pin:
+        description: "SUSFS pin (40-char sha). Empty = floating gki-android15-6.6 tip"
+        type: string
+        default: ""
+      ds_pin:
+        description: "Droidspaces-OSS pin (40-char sha). Empty = floating main tip"
+        type: string
+        default: ""
+      nm_pin:
+        description: "NoMount pin (40-char sha). Empty = floating dev tip"
+        type: string
+        default: ""
+  schedule:
+    - cron: "0 0 */3 * *"
+
+concurrency:
+  group: eronxcore-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SRC_DIR: ${{ github.workspace }}/src
+  WORK_DIR: ${{ github.workspace }}/workspace
+  ARTIFACT_DIR: ${{ github.workspace }}/artifact
+  DIST_DIR: ${{ github.workspace }}/dist
+  KERNEL_REV: android15-6.6-2026-10
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      release_type: ${{ steps.opts.outputs.release_type }}
+      use_ds: ${{ steps.opts.outputs.use_ds }}
+      use_nomount: ${{ steps.opts.outputs.use_nomount }}
+      artifact_name: ${{ steps.pkg.outputs.artifact_name }}
+      ksu_sha: ${{ steps.ksu.outputs.ksu_sha }}
+      ksu_version: ${{ steps.ksu.outputs.ksu_version }}
+      ksu_tag: ${{ steps.ksu.outputs.ksu_tag }}
+      susfs_commit: ${{ steps.susfs.outputs.susfs_commit }}
+      susfs_ver: ${{ steps.susfs.outputs.susfs_ver }}
+      ds_commit: ${{ steps.ds.outputs.ds_commit }}
+      ds_ver: ${{ steps.ds.outputs.ds_ver }}
+      nm_commit: ${{ steps.nm.outputs.nm_commit }}
+      nm_ver: ${{ steps.nm.outputs.nm_ver }}
+    steps:
+      - name: Resolve options
+        id: opts
+        run: |
+          set -euo pipefail
+          REL="${{ inputs.release_type }}"
+          [ -n "$REL" ] || REL="Release"
+          DS="${{ inputs.use_ds }}"
+          [ -n "$DS" ] || DS="true"
+          NM="${{ inputs.use_nomount }}"
+          [ -n "$NM" ] || NM="true"
+          CACHE="${{ inputs.use_cache }}"
+          [ -n "$CACHE" ] || CACHE="true"
+          case "$REL" in
+            Release|Pre-Release|None) ;;
+            *) echo "ERROR: invalid release_type: $REL" >&2; exit 1 ;;
+          esac
+          {
+            echo "release_type=$REL"
+            echo "use_ds=$DS"
+            echo "use_nomount=$NM"
+            echo "use_cache=$CACHE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Options: release_type=$REL use_ds=$DS use_nomount=$NM use_cache=$CACHE"
+
+      - name: Checkout manifest repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: src
+
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v3
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          testing: false
+
+      - name: Add 16 GB swap (ThinLTO)
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Sync repo workspace
+        id: sync
+        run: |
+          set -euo pipefail
+          git config --global safe.directory '*'
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git-core curl rsync python3 zip unzip
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo --output "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          export PATH="$HOME/bin:$PATH"
+          mkdir -p "$WORK_DIR"
+          cd "$WORK_DIR"
+          repo init -u https://github.com/Tomkun-desu/EronXCore-Kernel.git -b rodin --depth=1
+          for i in 1 2 3; do
+            repo sync -c -j"$(nproc)" && break || { [ "$i" -eq 3 ] && exit 1; sleep 30; }
+          done
+          test -s kernel-6.6/Makefile
+          test -s kernel_device_modules-6.6/build.sh
+          test -f build_mgk_64_k66.sh
+          test -f build.config
+          test -s kernel_device_modules-6.6/kernel/configs/rodin.config
+          test -s anykernel/anykernel.sh
+          test -d vendor/mediatek/kernel_modules
+          ls prebuilts/clang/host/linux-x86/clang-*/bin/clang >/dev/null
+          {
+            echo "device_modules_sha=$(git -C kernel_device_modules-6.6 rev-parse HEAD)"
+            echo "anykernel_sha=$(git -C anykernel rev-parse HEAD)"
+            echo "vendor_modules_sha=$(git -C vendor/mediatek/kernel_modules rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Workspace ready at $WORK_DIR"
+
+      - name: Set up KernelSU-Next
+        id: ksu
+        env:
+          KSU_PIN_INPUT: ${{ inputs.ksu_pin }}
+        run: bash "$SRC_DIR/.github/scripts/setup-ksu.sh"
+
+      - name: Apply SUSFS
+        id: susfs
+        env:
+          SUSFS_PIN_INPUT: ${{ inputs.susfs_pin }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$SRC_DIR/.github/scripts/setup-susfs.sh"
+
+      - name: Set up Droidspaces-OSS
+        id: ds
+        if: steps.opts.outputs.use_ds == 'true'
+        env:
+          DS_PIN_INPUT: ${{ inputs.ds_pin }}
+        run: bash "$SRC_DIR/.github/scripts/setup-droidspaces.sh"
+
+      - name: Set up NoMount
+        id: nm
+        if: steps.opts.outputs.use_nomount == 'true'
+        env:
+          NM_PIN_INPUT: ${{ inputs.nm_pin }}
+        run: bash "$SRC_DIR/.github/scripts/setup-nomount.sh"
+
+      - name: Apply kernel configs
+        env:
+          USE_DS: ${{ steps.opts.outputs.use_ds }}
+          USE_NOMOUNT: ${{ steps.opts.outputs.use_nomount }}
+        run: bash "$SRC_DIR/.github/scripts/apply-configs.sh"
+
+      - name: Restore Bazel cache
+        if: steps.opts.outputs.use_cache == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORK_DIR }}/out/bazel/output_user_root
+          key: eronxcore-bazel-${{ github.ref_name }}-${{ github.sha }}-${{ steps.ksu.outputs.ksu_sha }}-${{ steps.susfs.outputs.susfs_commit }}-${{ steps.opts.outputs.use_ds }}-${{ steps.opts.outputs.use_nomount }}
+          restore-keys: |
+            eronxcore-bazel-${{ github.ref_name }}-
+
+      - name: Build kernel
+        id: build
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          chmod +x build_mgk_64_k66.sh kernel_device_modules-6.6/build.sh || true
+          set +e
+          bash ./build_mgk_64_k66.sh > "$WORK_DIR/build.log" 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "===== build failed (rc=$rc): last 300 log lines ====="
+            tail -n 300 "$WORK_DIR/build.log" || true
+            echo "===== build errors ====="
+            grep -nE 'error:|fatal error:|ERROR:|FAILED' "$WORK_DIR/build.log" | tail -n 150 || true
+            exit "$rc"
+          fi
+          echo "===== build log tail ====="
+          tail -n 40 "$WORK_DIR/build.log"
+          echo "===== version lines ====="
+          grep -nE 'KernelSU-Next (version|tag)|SUSFS_VERSION' "$WORK_DIR/build.log" | tail -n 20 || true
+
+      - name: Verify final config and image
+        run: |
+          set -euo pipefail
+          CFG="$(find "$WORK_DIR/out" -path '*kernel_aarch64_config/out_dir/.config' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+          if [ -z "$CFG" ]; then
+            CFG="$(find "$WORK_DIR/out" -name '.config' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+          fi
+          [ -n "$CFG" ] && [ -f "$CFG" ] || { echo "ERROR: final kernel .config not found" >&2; exit 1; }
+          echo "Final config: $CFG"
+          grep -E '^(CONFIG_(KSU|NOMOUNT|SYSVIPC|PID_NS|IPC_NS|POSIX_MQUEUE|USER_NS|BINFMT|DEVTMPFS)|# CONFIG_USER_NS)' "$CFG" | head -120 || true
+          require_y() {
+            grep -qxF "$1=y" "$CFG" || { echo "ERROR: missing $1=y in final .config" >&2; exit 1; }
+          }
+          require_y CONFIG_KSU
+          for sym in \
+            CONFIG_KSU_SUSFS \
+            CONFIG_KSU_SUSFS_SUS_PATH \
+            CONFIG_KSU_SUSFS_SUS_MOUNT \
+            CONFIG_KSU_SUSFS_SUS_KSTAT \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            CONFIG_KSU_SUSFS_SUS_MAP; do
+            require_y "$sym"
+          done
+          if [ "${{ steps.opts.outputs.use_ds }}" = "true" ]; then
+            for sym in \
+              CONFIG_PID_NS CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE CONFIG_IPC_NS \
+              CONFIG_DEVTMPFS CONFIG_BINFMT_MISC CONFIG_BINFMT_SCRIPT CONFIG_BINFMT_ELF; do
+              require_y "$sym"
+            done
+            grep -qxF '# CONFIG_USER_NS is not set' "$CFG" || { echo "ERROR: CONFIG_USER_NS must be disabled" >&2; exit 1; }
+          fi
+          if [ "${{ steps.opts.outputs.use_nomount }}" = "true" ]; then
+            require_y CONFIG_NOMOUNT
+          fi
+          DIST="$WORK_DIR/out/mgk_64_k66/dist"
+          test -d "$DIST" || { echo "ERROR: dist directory missing: $DIST" >&2; exit 1; }
+          ls -la "$DIST" | head -80
+          for f in Image Image.gz Image.lz4 Image.gz-dtb; do
+            if [ -s "$DIST/$f" ]; then echo "Found kernel image: $DIST/$f"; break; fi
+          done
+          find "$DIST" -maxdepth 1 -name 'Image*' -size +0c | grep -q . || { echo "ERROR: no kernel image found in $DIST" >&2; exit 1; }
+
+      - name: Package AnyKernel3 flashable zip
+        id: pkg
+        env:
+          KSU_SHA: ${{ steps.ksu.outputs.ksu_sha }}
+          KSU_VERSION: ${{ steps.ksu.outputs.ksu_version }}
+          KSU_TAG: ${{ steps.ksu.outputs.ksu_tag }}
+          KSU_DESCRIBE: ${{ steps.ksu.outputs.ksu_describe }}
+          SUSFS_PIN: ${{ steps.susfs.outputs.susfs_commit }}
+          SUSFS_VER: ${{ steps.susfs.outputs.susfs_ver }}
+          SUSFS_FALLBACK: ${{ steps.susfs.outputs.susfs_fallback }}
+          SUSFS_PREINIT: ${{ steps.susfs.outputs.susfs_preinit }}
+          DS_PIN: ${{ steps.ds.outputs.ds_commit }}
+          DS_VER: ${{ steps.ds.outputs.ds_ver }}
+          NM_PIN: ${{ steps.nm.outputs.nm_commit }}
+          NM_VER: ${{ steps.nm.outputs.nm_ver }}
+          NM_WIRE: ${{ steps.nm.outputs.nm_wire }}
+          DEVICE_MODULES_SHA: ${{ steps.sync.outputs.device_modules_sha }}
+          ANYKERNEL_SHA: ${{ steps.sync.outputs.anykernel_sha }}
+          RELEASE_TYPE: ${{ steps.opts.outputs.release_type }}
+          USE_DS: ${{ steps.opts.outputs.use_ds }}
+          USE_NOMOUNT: ${{ steps.opts.outputs.use_nomount }}
+        run: bash "$SRC_DIR/.github/scripts/package.sh"
+
+      - name: Create release bundle
+        run: |
+          set -euo pipefail
+          NAME="${{ steps.pkg.outputs.artifact_name }}"
+          test -n "$NAME"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          ( cd "$ARTIFACT_DIR" && zip -r -q -9 "$DIST_DIR/$NAME.zip" . )
+          ( cd "$DIST_DIR" && sha256sum "$NAME.zip" > "$NAME.zip.sha256" )
+          cp "$ARTIFACT_DIR/BuildInfo-$NAME.md" "$DIST_DIR/"
+          ls -la "$DIST_DIR"
+          unzip -l "$DIST_DIR/$NAME.zip" | tail -n 25
+
+      - name: Upload flashable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ steps.pkg.outputs.artifact_name }}
+          path: ${{ env.DIST_DIR }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          path: ${{ env.WORK_DIR }}/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save Bazel cache
+        if: always() && steps.opts.outputs.use_cache == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.WORK_DIR }}/out/bazel/output_user_root
+          key: eronxcore-bazel-${{ github.ref_name }}-${{ github.sha }}-${{ steps.ksu.outputs.ksu_sha }}-${{ steps.susfs.outputs.susfs_commit }}-${{ steps.opts.outputs.use_ds }}-${{ steps.opts.outputs.use_nomount }}
+
+  release:
+    needs: build
+    if: needs.build.outputs.release_type == 'Release' || needs.build.outputs.release_type == 'Pre-Release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout manifest repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download flashable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: Delete previous EronXCore releases and tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t REL_TAGS < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | grep '^eroxcore-' || true)
+          for T in "${REL_TAGS[@]}"; do
+            echo "Deleting previous release: $T"
+            gh release delete "$T" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          done
+          mapfile -t REMOTE_TAGS < <(git ls-remote --tags --refs origin 'eroxcore-*' | awk '{print $2}' | sed 's#refs/tags/##' || true)
+          for T in "${REMOTE_TAGS[@]}"; do
+            echo "Deleting leftover tag: $T"
+            git push origin ":refs/tags/$T" || true
+          done
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          RELEASE_TYPE: ${{ needs.build.outputs.release_type }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          KSU_TAG: ${{ needs.build.outputs.ksu_tag }}
+          KSU_VERSION: ${{ needs.build.outputs.ksu_version }}
+          SUSFS_VER: ${{ needs.build.outputs.susfs_ver }}
+          DS_VER: ${{ needs.build.outputs.ds_ver }}
+          NM_VER: ${{ needs.build.outputs.nm_ver }}
+          USE_DS: ${{ needs.build.outputs.use_ds }}
+          USE_NOMOUNT: ${{ needs.build.outputs.use_nomount }}
+        run: |
+          set -euo pipefail
+          TAG="eroxcore-latest"
+          ZIP="dist/${ARTIFACT_NAME}.zip"
+          SHA="dist/${ARTIFACT_NAME}.zip.sha256"
+          INFO="dist/BuildInfo-${ARTIFACT_NAME}.md"
+          test -s "$ZIP"
+          test -s "$SHA"
+          test -s "$INFO"
+          TITLE="EronXCore OSS Kernel 6.6 - KSU-Next ${KSU_TAG} (${KSU_VERSION}) - SUSFS ${SUSFS_VER}"
+          if [ "$USE_DS" = "true" ]; then TITLE="${TITLE} - Droidspaces ${DS_VER}"; fi
+          if [ "$USE_NOMOUNT" = "true" ]; then TITLE="${TITLE} - NoMount ${NM_VER}"; fi
+          NOTES="dist/ReleaseNotes.md"
+          {
+            cat "$INFO"
+            echo ""
+            echo "## Assets"
+            echo ""
+            echo "- ${ARTIFACT_NAME}.zip: flashable AnyKernel3 zip for POCO X7 Pro (rodin)"
+            echo "- ${ARTIFACT_NAME}.zip.sha256: sha256 checksum of the zip"
+            echo "- BuildInfo-${ARTIFACT_NAME}.md: build metadata"
+          } > "$NOTES"
+          ARGS=(--title "$TITLE" --notes-file "$NOTES" --target "$TARGET_SHA" "$TAG" "$ZIP" "$SHA" "$INFO")
+          if [ "$RELEASE_TYPE" = "Pre-Release" ]; then
+            ARGS=(--prerelease "${ARGS[@]}")
+          fi
+          gh release create "${ARGS[@]}" --repo "$GITHUB_REPOSITORY"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name,tagName,url,isPrerelease,assets
