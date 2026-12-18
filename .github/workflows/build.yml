@@ -261,7 +261,8 @@ jobs:
           fi
           DIST="$WORK_DIR/out/mgk_64_k66/dist"
           test -d "$DIST" || { echo "ERROR: dist directory missing: $DIST" >&2; exit 1; }
-          ls -la "$DIST" | head -80
+          find "$DIST" -maxdepth 1 -type f -name 'Image*' -printf '%10s  %f\n' | sort -k2
+          echo "dist files: $(find "$DIST" -maxdepth 1 -type f | wc -l)"
           for f in Image Image.gz Image.lz4 Image.gz-dtb; do
             if [ -s "$DIST/$f" ]; then echo "Found kernel image: $DIST/$f"; break; fi
           done

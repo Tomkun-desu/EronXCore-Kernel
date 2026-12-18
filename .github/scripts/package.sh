@@ -38,7 +38,14 @@ if [ -z "$IMG_SRC" ]; then
   IMG_SRC="$(find -L "$WORK_DIR" -maxdepth 8 -path '*mgk_64_k66*' -name 'Image' -type f 2>/dev/null | head -n1 || true)"
 fi
 [ -n "$IMG_SRC" ] && [ -f "$IMG_SRC" ] || { echo "ERROR: built kernel image not found under $DIST" >&2; exit 1; }
-echo "Using kernel image: $IMG_SRC ($(stat -c%s "$IMG_SRC") bytes)"
+# Keep the real filename: AnyKernel3 only decompresses Image.gz/Image.lz4 when the
+# staged name says so, so renaming a compressed image to "Image" would flash garbage.
+IMG_NAME="$(basename "$IMG_SRC")"
+case "$IMG_NAME" in
+  Image|Image.gz|Image.lz4|Image.gz-dtb) ;;
+  *) echo "ERROR: unsupported kernel image name: $IMG_NAME" >&2; exit 1 ;;
+esac
+echo "Using kernel image: $IMG_SRC ($(stat -c%s "$IMG_SRC") bytes, staged as $IMG_NAME)"
 
 # Stage the Eron AnyKernel3 rodin tree (already synced by repo).
 AK_SRC="$WORK_DIR/anykernel"
@@ -54,7 +61,7 @@ done
 rm -rf "$ARTIFACT"
 mkdir -p "$ARTIFACT"
 cp -a "$AK_SRC/anykernel.sh" "$AK_SRC/META-INF" "$AK_SRC/tools" "$ARTIFACT/"
-cp -a "$IMG_SRC" "$ARTIFACT/Image"
+cp -a "$IMG_SRC" "$ARTIFACT/$IMG_NAME"
 chmod 755 "$ARTIFACT/anykernel.sh" "$ARTIFACT/META-INF/com/google/android/update-binary" "$ARTIFACT/tools/"*
 chmod 755 "$ARTIFACT/tools/ak3-core.sh"
 
@@ -73,9 +80,9 @@ printf '%s\n' \
   '+====================================+' \
   > "$ARTIFACT/banner"
 
-( cd "$ARTIFACT" && sha256sum Image > Image.sha256 )
-IMG_SIZE="$(stat -c%s "$ARTIFACT/Image")"
-IMG_SHA="$(sha256sum "$ARTIFACT/Image" | cut -d' ' -f1)"
+( cd "$ARTIFACT" && sha256sum "$IMG_NAME" > "$IMG_NAME.sha256" )
+IMG_SIZE="$(stat -c%s "$ARTIFACT/$IMG_NAME")"
+IMG_SHA="$(sha256sum "$ARTIFACT/$IMG_NAME" | cut -d' ' -f1)"
 
 DS_PIN_VAL="${DS_PIN:-}"
 NM_PIN_VAL="${NM_PIN:-}"
@@ -124,7 +131,7 @@ cat > "$ARTIFACT/BuildInfo-$BASE.md" <<EOF
 - Inputs: event=${GITHUB_EVENT_NAME}, release_type=${IN_REL:-default}, use_ds=${IN_DS}, use_nomount=${IN_NM}
 - SUSFS pin source: $([ "${SUSFS_FALLBACK:-false}" = "true" ] && echo "last known-good fallback" || echo "floating gki-android15-6.6 tip")
 - kernel.string: $KSTRING
-- Image: $IMG_SIZE bytes, sha256 $IMG_SHA
+- Image: $IMG_NAME, $IMG_SIZE bytes, sha256 $IMG_SHA
 - Artifact: $BASE.zip (direct-flashable AnyKernel3 tree + this BuildInfo)
 EOF
 
@@ -133,7 +140,7 @@ rm -f "$WORK_DIR/_verify_$BASE.zip"
 ( cd "$ARTIFACT" && zip -r -q -9 "$WORK_DIR/_verify_$BASE.zip" . )
 ZIP_LIST="$(unzip -Z1 "$WORK_DIR/_verify_$BASE.zip")"
 echo "$ZIP_LIST"
-for ENTRY in 'META-INF/com/google/android/update-binary' 'anykernel.sh' 'Image' 'banner' "BuildInfo-$BASE.md" 'Image.sha256'; do
+for ENTRY in 'META-INF/com/google/android/update-binary' 'anykernel.sh' "$IMG_NAME" 'banner' "BuildInfo-$BASE.md" "$IMG_NAME.sha256"; do
   grep -qx "$ENTRY" <<< "$ZIP_LIST" || { echo "ERROR: staged artifact missing entry: $ENTRY" >&2; exit 1; }
 done
 rm -f "$WORK_DIR/_verify_$BASE.zip"
