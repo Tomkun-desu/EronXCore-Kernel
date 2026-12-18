@@ -23,7 +23,7 @@ KVER_FULL="${KVER}${KEXTRA}"
 [ -n "${SUSFS_VER:-}" ] || { echo "ERROR: susfs_ver is empty" >&2; exit 1; }
 
 SHORT_SHA="${GITHUB_SHA:0:12}"
-BASE="EronXCore-6.6.${KVER}-${SHORT_SHA}"
+BASE="EronXCore-${KVER}-${SHORT_SHA}"
 echo "Artifact base: $BASE"
 
 # Pick the kernel image from the build dist. Prefer raw Image, then Image.gz, then Image.lz4.
@@ -162,6 +162,7 @@ rm -f "$WORK_DIR/_verify_$BASE.zip"
 
 {
   echo "artifact_name=$BASE"
+  echo "kver=$KVER_FULL"
   echo "ds_ver_display=$DS_VER"
   echo "nm_ver_display=$NM_VER"
 } >> "$GITHUB_OUTPUT"
