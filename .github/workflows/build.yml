@@ -54,7 +54,7 @@ env:
   WORK_DIR: ${{ github.workspace }}/workspace
   ARTIFACT_DIR: ${{ github.workspace }}/artifact
   DIST_DIR: ${{ github.workspace }}/dist
-  KERNEL_REV: android15-6.6-lts
+  KERNEL_REV: android15-6.6-lts @ 6.6.163 (564c09f7bf21)
 
 jobs:
   build:
@@ -156,6 +156,44 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Workspace ready at $WORK_DIR"
 
+      - name: Pin kernel/common to 6.6.163 (Eron line)
+        id: kpin
+        run: |
+          set -euo pipefail
+          K="$WORK_DIR/kernel-6.6"
+          SHA="564c09f7bf21056f6d13be43be5523fdb91d5cb9"
+          cur="$(git -C "$K" rev-parse HEAD 2>/dev/null || true)"
+          if [ "$cur" = "$SHA" ]; then
+            echo "kernel/common already at $SHA"
+          else
+            pinned=false
+            for url in \
+              "https://android.googlesource.com/kernel/common" \
+              "https://android-review.googlesource.com/kernel/common"; do
+              if git -C "$K" fetch --depth=1 "$url" "$SHA" >/dev/null 2>&1 \
+                 && git -C "$K" checkout --detach --quiet FETCH_HEAD; then
+                pinned=true
+                echo "kernel/common fetched by SHA from $url"
+                break
+              fi
+            done
+            if [ "$pinned" != true ]; then
+              echo "git fetch by SHA unavailable; downloading gitiles archive for $SHA"
+              TMP="$RUNNER_TEMP/kernel-common-163.tar.gz"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$TMP" \
+                "https://android.googlesource.com/kernel/common/+archive/$SHA.tar.gz"
+              find "$K" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+              tar -xzf "$TMP" -C "$K"
+              rm -f "$TMP"
+              rm -rf "$K/.git"
+            fi
+          fi
+          grep -q '^VERSION = 6$' "$K/Makefile" || { echo "ERROR: kernel/common VERSION mismatch" >&2; exit 1; }
+          grep -q '^PATCHLEVEL = 6$' "$K/Makefile" || { echo "ERROR: kernel/common PATCHLEVEL mismatch" >&2; exit 1; }
+          grep -q '^SUBLEVEL = 163$' "$K/Makefile" || { echo "ERROR: kernel/common is not 6.6.163" >&2; exit 1; }
+          echo "kernel/common pinned to 6.6.163 (tree sha $SHA)"
+          echo "kernel_sha=$SHA" >> "$GITHUB_OUTPUT"
+
       - name: Set up KernelSU-Next
         id: ksu
         env:
@@ -185,6 +223,9 @@ jobs:
 
       - name: Patch device modules for AOSP 6.6 API
         run: bash "$SRC_DIR/.github/scripts/patch-device-modules.sh"
+
+      - name: Fix kernel/common coresight build for clang unrolled loops
+        run: bash "$SRC_DIR/.github/scripts/fix-coresight-build.sh"
 
       - name: Apply kernel configs
         env:

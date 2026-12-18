@@ -80,6 +80,8 @@ if [ -n "${SUSFS_TIP2:-}" ] && [ "$SUSFS_TIP2" != "$SUSFS_TIP" ]; then
 fi
 
 TASK_MMU="$KERNEL/fs/proc/task_mmu.c"
+TASK_MMU_BACKUP="$RUNNER_TEMP/task_mmu.c.susfs-orig"
+cp -f "$TASK_MMU" "$TASK_MMU_BACKUP"
 apply_susfs() {
   git -C "$KERNEL" apply --check "./$SUSFS_PATCH" 2>"$RUNNER_TEMP/susfs-apply.err" \
     && git -C "$KERNEL" apply "./$SUSFS_PATCH"
@@ -104,6 +106,7 @@ apply_susfs_adaptive() {
   cat "$RUNNER_TEMP/susfs-apply.err" >&2 || true
   grep -q 'vma_data_pages' "$TASK_MMU" || return 1
   echo "Retrying with pgsize_migration symbol normalization (vma_data_pages -> vma_pages)..." >&2
+  cp -f "$TASK_MMU_BACKUP" "$TASK_MMU"
   sed -i 's/vma_data_pages/vma_pages/g' "$TASK_MMU"
   if apply_susfs; then return 0; fi
   rm -f "$RUNNER_TEMP/susfs-adapted.patch"
@@ -117,7 +120,11 @@ apply_susfs_adaptive() {
 
 # Roll back only the staged SUSFS tree state before trying another pin.
 reset_susfs_tree() {
-  git -C "$KERNEL" checkout -- fs/proc/task_mmu.c 2>/dev/null || true
+  if [ -f "$TASK_MMU_BACKUP" ]; then
+    cp -f "$TASK_MMU_BACKUP" "$TASK_MMU"
+  else
+    git -C "$KERNEL" checkout -- fs/proc/task_mmu.c 2>/dev/null || true
+  fi
 }
 
 last_good_susfs_pin() {
