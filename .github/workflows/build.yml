@@ -227,6 +227,9 @@ jobs:
       - name: Fix kernel/common coresight build for clang unrolled loops
         run: bash "$SRC_DIR/.github/scripts/fix-coresight-build.sh"
 
+      - name: Export shmem_file for external kernel modules
+        run: bash "$SRC_DIR/.github/scripts/fix-shmem-export.sh"
+
       - name: Apply kernel configs
         env:
           USE_DS: ${{ steps.opts.outputs.use_ds }}
