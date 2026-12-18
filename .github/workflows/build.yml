@@ -54,7 +54,7 @@ env:
   WORK_DIR: ${{ github.workspace }}/workspace
   ARTIFACT_DIR: ${{ github.workspace }}/artifact
   DIST_DIR: ${{ github.workspace }}/dist
-  KERNEL_REV: android15-6.6-2026-10
+  KERNEL_REV: android15-6.6-lts
 
 jobs:
   build:

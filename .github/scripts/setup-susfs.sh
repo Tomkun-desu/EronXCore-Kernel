@@ -2,6 +2,7 @@
 set -euo pipefail
 
 KERNEL="$WORK_DIR/kernel-6.6"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUSFS_URL="https://gitlab.com/simonpunk/susfs4ksu.git"
 SUSFS_MIRROR="https://github.com/ShirkNeko/susfs4ksu.git"
 SUSFS_BRANCH="gki-android15-6.6"
@@ -63,6 +64,7 @@ stage_susfs() {
   cp -f "$RUNNER_TEMP/susfs4ksu/kernel_patches/fs/"* "$KERNEL/fs/"
   cp -f "$RUNNER_TEMP/susfs4ksu/kernel_patches/include/linux/"* "$KERNEL/include/linux/"
   cp -f "$RUNNER_TEMP/susfs4ksu/kernel_patches/$SUSFS_PATCH" "$KERNEL/"
+  rm -f "$RUNNER_TEMP/susfs-adapted.patch"
   SUSFS_VER="$(grep -m1 '#define SUSFS_VERSION' "$RUNNER_TEMP/susfs4ksu/kernel_patches/include/linux/susfs.h" | awk -F'"' '{print $2}')"
   [ -n "$SUSFS_VER" ] || { echo "ERROR: SUSFS_VERSION not found at $pin" >&2; return 1; }
   echo "SUSFS patch file: $SUSFS_PATCH"
@@ -82,14 +84,33 @@ apply_susfs() {
   git -C "$KERNEL" apply --check "./$SUSFS_PATCH" 2>"$RUNNER_TEMP/susfs-apply.err" \
     && git -C "$KERNEL" apply "./$SUSFS_PATCH"
 }
+apply_susfs_adapted() {
+  local adapted="$RUNNER_TEMP/susfs-adapted.patch"
+  if [ ! -s "$adapted" ]; then
+    python3 "$SCRIPT_DIR/normalize-susfs-patch.py" "$KERNEL/$SUSFS_PATCH" "$KERNEL" "$adapted" \
+      || { echo "normalize-susfs-patch made no changes" >&2; return 1; }
+  fi
+  git -C "$KERNEL" apply --check "$adapted" 2>"$RUNNER_TEMP/susfs-apply.err" \
+    && git -C "$KERNEL" apply "$adapted"
+}
 apply_susfs_adaptive() {
   apply_susfs && return 0
   echo "WARNING: $SUSFS_PATCH does not apply to the pristine tree:" >&2
+  cat "$RUNNER_TEMP/susfs-apply.err" >&2 || true
+  if apply_susfs_adapted; then
+    echo "Applied context-normalized SUSFS patch (upstream context drift only)"
+    return 0
+  fi
   cat "$RUNNER_TEMP/susfs-apply.err" >&2 || true
   grep -q 'vma_data_pages' "$TASK_MMU" || return 1
   echo "Retrying with pgsize_migration symbol normalization (vma_data_pages -> vma_pages)..." >&2
   sed -i 's/vma_data_pages/vma_pages/g' "$TASK_MMU"
   if apply_susfs; then return 0; fi
+  rm -f "$RUNNER_TEMP/susfs-adapted.patch"
+  if apply_susfs_adapted; then
+    echo "Applied context-normalized SUSFS patch after pgsize_migration normalization"
+    return 0
+  fi
   cat "$RUNNER_TEMP/susfs-apply.err" >&2 || true
   return 1
 }

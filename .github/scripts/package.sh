@@ -118,7 +118,7 @@ cat > "$ARTIFACT/BuildInfo-$BASE.md" <<EOF
 - Branch: ${GITHUB_REF_NAME}
 - Manifest commit: ${GITHUB_SHA} (short: ${SHORT_SHA})
 - Device: POCO X7 Pro (rodin)
-- Kernel: ${KVER_FULL} (AOSP common ${KERNEL_REV:-unknown}, revision android15-6.6)
+- Kernel: ${KVER_FULL} (AOSP common ${KERNEL_REV:-unknown})
 - KernelSU-Next: ${KSU_TAG} (${KSU_VERSION}, ${KSU_DESCRIBE:-$KSU_TAG}, dev-susfs @ pershoot/KernelSU-Next, commit ${KSU_SHA})
 - SUSFS: ${SUSFS_NOTE}
 - SUSFS preinit hooks: ${SUSFS_PREINIT:-none} (tiann-style preinit API vs KernelSU-Next)

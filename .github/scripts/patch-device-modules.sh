@@ -13,36 +13,55 @@ if [ ! -f "$MI_BSG" ]; then
   exit 0
 fi
 
-python3 - "$BSG_H" "$MI_BSG" <<'PY'
+STATUS_FILE="$RUNNER_TEMP/mi_ufs_patch_status"
+python3 - "$BSG_H" "$MI_BSG" "$STATUS_FILE" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 header = Path(sys.argv[1])
 source = Path(sys.argv[2])
+status_file = Path(sys.argv[3])
 htext = header.read_text()
 ctext = source.read_text()
 
-proto = re.search(r"bsg_setup_queue\s*\((.*?)\)\s*;", htext, re.S)
-if not proto:
-    sys.exit("ERROR: bsg_setup_queue prototype not found in bsg-lib.h")
-params = [p.strip() for p in proto.group(1).split(",") if p.strip()]
-print("AOSP bsg_setup_queue parameters: %d" % len(params))
 
-if len(params) >= 6:
-    print("bsg_setup_queue already accepts a reply size; device tree left unchanged")
+def param_count(params: str) -> int:
+    return len([p for p in params.split(",") if p.strip()])
+
+
+decl = re.search(r"bsg_setup_queue\s*\((.*?)\)\s*;", htext, re.S)
+macro = re.search(r"#define\s+bsg_setup_queue\s*\(([^)]*)\)", htext)
+decl_n = param_count(decl.group(1)) if decl else 0
+macro_n = param_count(macro.group(1)) if macro else 0
+call = re.search(r"bsg_setup_queue\s*\((.*?)\)\s*;", ctext, re.S)
+if not call:
+    sys.exit("ERROR: bsg_setup_queue call not found in mi_ufs_bsg.c")
+call_n = param_count(call.group(1))
+
+print("bsg_setup_queue arity: decl=%d macro=%d mi_ufs_call=%d" % (decl_n, macro_n, call_n))
+if max(decl_n, macro_n) == 0:
+    sys.exit("ERROR: bsg_setup_queue prototype not found in bsg-lib.h")
+
+if max(decl_n, macro_n) >= 6:
+    # AOSP >= 6.6.15x declares the 5-arg KMI symbol and defines a 6-arg in-tree
+    # macro forwarding to __bsg_setup_queue(..., reply_len). mi_ufs already
+    # passes sizeof(struct ufs_rpmb_reply); nothing to change.
+    if call_n < 6:
+        sys.exit("ERROR: kernel accepts a reply_len but mi_ufs calls %d args" % call_n)
+    status_file.write_text("unchanged\n")
+    print("kernel already routes bsg_setup_queue(..., reply_len); device tree left unchanged")
     sys.exit(0)
 
 marker = "EronXCore: enlarge ARPMB reply buffer"
 if marker in ctext:
+    status_file.write_text("patched\n")
     print("device compatibility patch already present")
     sys.exit(0)
 
-call = re.search(r"bsg_setup_queue\s*\((.*?)\)\s*;", ctext, re.S)
-if not call:
-    sys.exit("ERROR: bsg_setup_queue call not found in mi_ufs_bsg.c")
 args = call.group(1).strip()
 if args.count(",") < 5:
+    status_file.write_text("unchanged\n")
     print("mi_ufs_bsg.c already calls the 5-argument API; no patch needed")
     sys.exit(0)
 
@@ -76,10 +95,22 @@ insert = (
 )
 ctext = ctext.replace(anchor, insert, 1)
 source.write_text(ctext)
+status_file.write_text("patched\n")
 print("patched mi_ufs_bsg.c: 5-argument bsg_setup_queue + ARPMB reply buffer")
 PY
 
-grep -q 'bsg_setup_queue(bsg_dev, dev_name(bsg_dev), ufs_bsg_request, NULL, 0);' "$MI_BSG"
-grep -q 'EronXCore: enlarge ARPMB reply buffer' "$MI_BSG"
-grep -q 'kzalloc(sizeof(struct ufs_rpmb_reply), GFP_KERNEL)' "$MI_BSG"
-echo "device module API patch verified"
+case "$(cat "$STATUS_FILE")" in
+  unchanged)
+    echo "mi_ufs bsg patch: not required on this kernel/common revision"
+    ;;
+  patched)
+    grep -q 'bsg_setup_queue(bsg_dev, dev_name(bsg_dev), ufs_bsg_request, NULL, 0);' "$MI_BSG"
+    grep -q 'EronXCore: enlarge ARPMB reply buffer' "$MI_BSG"
+    grep -q 'kzalloc(sizeof(struct ufs_rpmb_reply), GFP_KERNEL)' "$MI_BSG"
+    echo "mi_ufs bsg patch applied and verified"
+    ;;
+  *)
+    echo "ERROR: unknown patch status: $(cat "$STATUS_FILE")" >&2
+    exit 1
+    ;;
+esac
